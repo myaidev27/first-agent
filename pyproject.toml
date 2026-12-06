@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "ddgs>=9.16.1",
     "pydantic-ai-slim[google,groq,openai]>=2.79.0",
     "python-dotenv>=1.2.4",
 ]
