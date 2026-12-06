@@ -1,8 +1,10 @@
+import subprocess
 from pathlib import Path
 from dataclasses import dataclass
 from dotenv import load_dotenv
 from ddgs import DDGS
 from pydantic_ai import Agent, ModelSettings, RunContext
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.providers.ollama import OllamaProvider
@@ -20,7 +22,7 @@ ollama_local = OllamaModel(
     settings=ModelSettings(request_timeout=5.0),
 )
 
-# 2. Cloud fallbacks
+# 2. Cloud fallbacks (free tier)
 groq_fast = "groq:openai/gpt-oss-120b"
 gemini_flash = "google:gemini-3.5-flash-lite"
 
@@ -35,8 +37,9 @@ agent = Agent(
     model=router_model,
     deps_type=AgentDeps,
     instructions=(
-        "You are a helpful developer assistant. Use your tools to read local files "
-        "in the workspace or search the web for up-to-date information when needed."
+        "You are a helpful developer assistant running inside the user's ai-workspace. "
+        "Use your tools to read/write files, search the web, or run shell commands "
+        "when requested. Keep responses concise and practical."
     ),
 )
 
@@ -69,15 +72,94 @@ def read_workspace_file(ctx: RunContext[AgentDeps], relative_path: str) -> str:
 
     return target.read_text(encoding="utf-8")[:8000]
 
-if __name__ == "__main__":
-    deps = AgentDeps(workspace_dir=Path.home() / "ai-workspace")
+@agent.tool
+def write_workspace_file(ctx: RunContext[AgentDeps], relative_path: str, content: str) -> str:
+    """Create or overwrite a file inside ai-workspace after user approval."""
+    base = ctx.deps.workspace_dir.resolve()
+    target = (base / relative_path).resolve()
 
-    result = agent.run_sync(
-        "Read 'first-agent/pyproject.toml', then search the web for PydanticAI "
-        "and summarize what you find in 5 clear bullet points.",
-        deps=deps,
-    )
+    if not target.is_relative_to(base):
+        return "Error: Access denied. You can only write files inside ai-workspace."
 
-    print(f"Answered by: {result.response.model_name}")
+    preview = content if len(content) <= 500 else content[:500] + "\n... [truncated]"
+    print(f"\n[Approval Required] Write file: {relative_path}")
     print("-" * 40)
-    print(result.output)
+    print(preview)
+    print("-" * 40)
+
+    choice = input("Approve file write? [y/N]: ").strip().lower()
+    if choice not in {"y", "yes"}:
+        return "Action cancelled by user. Do not retry unless asked."
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"Successfully wrote {len(content)} characters to '{relative_path}'."
+
+@agent.tool
+def run_workspace_command(ctx: RunContext[AgentDeps], command: str) -> str:
+    """Run a shell command inside ai-workspace after explicit user approval."""
+    base = ctx.deps.workspace_dir.resolve()
+
+    print(f"\n[Approval Required] Run shell command in {base}:")
+    print(f"  $ {command}")
+    choice = input("Approve command execution? [y/N]: ").strip().lower()
+    if choice not in {"y", "yes"}:
+        return "Command execution cancelled by user. Do not retry unless asked."
+
+    try:
+        completed = subprocess.run(
+            command,
+            shell=True,
+            cwd=base,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        output = (completed.stdout + completed.stderr).strip()
+        return f"Exit code: {completed.returncode}\nOutput:\n{output[:4000]}"
+    except subprocess.TimeoutExpired:
+        return "Error: Command timed out after 30 seconds."
+    except Exception as e:
+        return f"Error running command: {e}"
+
+def main() -> None:
+    deps = AgentDeps(workspace_dir=Path.home() / "ai-workspace")
+    history: list[ModelMessage] = []
+
+    print("AI-Dev Assistant ready (Ollama 5s -> Groq -> Gemini)")
+    print("Tools: search_web, read_workspace_file, write_workspace_file [y/N], run_workspace_command [y/N]")
+    print("Commands: '/clear' to reset memory, 'exit' or 'quit' to stop.\n")
+
+    while True:
+        try:
+            user_input = input("You: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nGoodbye!")
+            break
+
+        if not user_input:
+            continue
+        if user_input.lower() in {"exit", "quit"}:
+            print("Goodbye!")
+            break
+        if user_input.lower() == "/clear":
+            history.clear()
+            print("[Memory cleared]\n")
+            continue
+
+        recent_history = history[-20:]
+
+        try:
+            result = agent.run_sync(
+                user_input,
+                deps=deps,
+                message_history=recent_history,
+            )
+            history = result.all_messages()
+
+            print(f"\nAssistant ({result.response.model_name}):\n{result.output}\n")
+        except Exception as e:
+            print(f"\n[Error] All providers failed: {e}\n")
+
+if __name__ == "__main__":
+    main()
